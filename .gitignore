@@ -1,0 +1,6 @@
+__pycache__/
+*.py[cod]
+.venv/
+*.csv.tmp
+progress.html.tmp
+/sites/

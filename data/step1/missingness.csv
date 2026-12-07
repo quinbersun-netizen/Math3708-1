@@ -1,0 +1,57 @@
+﻿client,hospital,source_field,missing,retained_field
+0,Cleveland,age,0,True
+0,Cleveland,sex,0,True
+0,Cleveland,cp,0,True
+0,Cleveland,trestbps,0,True
+0,Cleveland,chol,0,True
+0,Cleveland,fbs,0,True
+0,Cleveland,restecg,0,True
+0,Cleveland,thalach,0,True
+0,Cleveland,exang,0,True
+0,Cleveland,oldpeak,0,True
+0,Cleveland,slope,0,False
+0,Cleveland,ca,4,False
+0,Cleveland,thal,2,False
+0,Cleveland,target,0,True
+1,Hungarian,age,0,True
+1,Hungarian,sex,0,True
+1,Hungarian,cp,0,True
+1,Hungarian,trestbps,1,True
+1,Hungarian,chol,23,True
+1,Hungarian,fbs,8,True
+1,Hungarian,restecg,1,True
+1,Hungarian,thalach,1,True
+1,Hungarian,exang,1,True
+1,Hungarian,oldpeak,0,True
+1,Hungarian,slope,190,False
+1,Hungarian,ca,291,False
+1,Hungarian,thal,266,False
+1,Hungarian,target,0,True
+2,Switzerland,age,0,True
+2,Switzerland,sex,0,True
+2,Switzerland,cp,0,True
+2,Switzerland,trestbps,2,True
+2,Switzerland,chol,0,True
+2,Switzerland,fbs,75,True
+2,Switzerland,restecg,1,True
+2,Switzerland,thalach,1,True
+2,Switzerland,exang,1,True
+2,Switzerland,oldpeak,6,True
+2,Switzerland,slope,17,False
+2,Switzerland,ca,118,False
+2,Switzerland,thal,52,False
+2,Switzerland,target,0,True
+3,Long Beach VA,age,0,True
+3,Long Beach VA,sex,0,True
+3,Long Beach VA,cp,0,True
+3,Long Beach VA,trestbps,56,True
+3,Long Beach VA,chol,7,True
+3,Long Beach VA,fbs,7,True
+3,Long Beach VA,restecg,0,True
+3,Long Beach VA,thalach,53,True
+3,Long Beach VA,exang,53,True
+3,Long Beach VA,oldpeak,56,True
+3,Long Beach VA,slope,102,False
+3,Long Beach VA,ca,198,False
+3,Long Beach VA,thal,166,False
+3,Long Beach VA,target,0,True
