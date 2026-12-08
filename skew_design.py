@@ -5,19 +5,28 @@ import numpy as np
 
 from training import ClientData
 
-CONDITIONS = (
-    ("balanced", "均衡基准", "baseline", 0),
-    ("quantity_mild", "数量 · 轻度", "quantity", 1),
-    ("quantity_severe", "数量 · 重度", "quantity", 2),
-    ("label_mild", "标签 · 轻度", "label", 1),
-    ("label_severe", "标签 · 重度", "label", 2),
-    ("feature_mild", "特征 · 轻度", "feature", 1),
-    ("feature_severe", "特征 · 重度", "feature", 2),
+LEVELS = (("mild", "轻度"), ("severe", "重度"), ("extreme", "极度"))
+FAMILIES = (("quantity", "数量"), ("label", "标签"), ("feature", "特征"))
+CONDITIONS = (("balanced", "均衡基准", "baseline", 0),) + tuple(
+    (f"{family}_{level}", f"{name} · {strength}", family, i)
+    for family, name in FAMILIES for i, (level, strength) in enumerate(LEVELS, 1)
 )
-FRACTIONS = {1: (0.4, 0.3, 0.2, 0.1), 2: (0.55, 0.25, 0.15, 0.05)}
-LABEL_MAGNITUDE = {1: 0.15, 2: 0.30}
-FEATURE_MAGNITUDE = {1: 0.5, 2: 1.0}
-SHIFT_PATTERN = np.array([-1, -1 / 3, 1 / 3, 1])
+FRACTIONS = {
+    1: (0.40, 0.30, 0.20, 0.10),
+    2: (0.55, 0.25, 0.15, 0.05),
+    3: (0.70, 0.18, 0.09, 0.03),
+}
+LABEL_MAGNITUDE = {1: 0.15, 2: 0.30, 3: 0.47}
+FEATURE_MAGNITUDE = {1: 0.5, 2: 1.0, 3: 2.0}
+LABEL_PATTERN = np.array([-1, -1 / 3, 1 / 3, 1])
+SHIFT_FEATURES = ("age", "trestbps", "chol", "thalach", "oldpeak")
+# Fixed before training. Each feature has the same shift levels but different client directions.
+FEATURE_PATTERN = np.array([
+    [-3, -3, -3, -1, -1],
+    [-1,  1,  3, -3,  1],
+    [ 1,  3, -1,  3, -3],
+    [ 3, -1,  1,  1,  3],
+], dtype=float) / 3
 
 
 @dataclass(frozen=True)
@@ -105,12 +114,12 @@ def scenarios(data):
     pi = len(positive) / total
     baseline = None
     condition_audit = []
-    for key, label, family, level in CONDITIONS:
+    for key, _, family, level in CONDITIONS:
         fraction = FRACTIONS[level] if family == "quantity" else (0.25,) * 4
         sizes = apportion(np.array(fraction) * total, total)
         target_rate = np.full(4, pi)
         if family == "label":
-            target_rate += LABEL_MAGNITUDE[level] * SHIFT_PATTERN
+            target_rate += LABEL_MAGNITUDE[level] * LABEL_PATTERN
         counts = apportion(sizes * target_rate, len(positive))
         negative_counts = sizes - counts
         check(np.all(counts > 0) and np.all(negative_counts > 0), f"{key}: client without both labels")
@@ -128,8 +137,9 @@ def scenarios(data):
                 np.testing.assert_array_equal(indices, reference)
 
         clients, audit = [], []
-        shifts = FEATURE_MAGNITUDE[level] * SHIFT_PATTERN if family == "feature" else np.zeros(4)
-        shift_columns = [data.feature_names.index(name) for name in ("trestbps", "chol")]
+        alpha = FEATURE_MAGNITUDE[level] if family == "feature" else 0.0
+        shifts = alpha * FEATURE_PATTERN
+        shift_columns = [data.feature_names.index(name) for name in SHIFT_FEATURES]
         validation_slices = np.array_split(data.validation, 4)
         for site, (indices, shift) in enumerate(zip(allocation, shifts, strict=True)):
             x_train = data.x[indices].copy()
@@ -147,14 +157,16 @@ def scenarios(data):
                 column = x_train[:, data.feature_names.index(name)]
                 stats[f"{name}_mean"] = float(column.mean())
                 stats[f"{name}_sd"] = float(column.std(ddof=1))
+            offsets = {}
+            for name, offset in zip(SHIFT_FEATURES, shift, strict=True):
+                offsets[f"{name}_shift_sd"] = float(offset)
+                offsets[f"{name}_shift_raw"] = float(offset * data.scale[data.continuous.index(name)])
             source_mix = {f"source_client_{i}": int((data.source_site[indices] == i).sum()) for i in range(4)}
             audit.append(dict(seed=data.seed, condition=key, client=site, n=len(indices),
                               positive=int(labels.sum()), negative=len(indices) - int(labels.sum()),
                               positive_rate=float(labels.mean()), target_rate=float(target_rate[site]),
-                              target_share=float(fraction[site]), shift_sd=float(shift),
-                              trestbps_shift_raw=float(shift * data.scale[data.continuous.index("trestbps")]),
-                              chol_shift_raw=float(shift * data.scale[data.continuous.index("chol")]),
-                              **source_mix, **stats))
+                              target_share=float(fraction[site]), feature_alpha_sd=alpha,
+                              **offsets, **source_mix, **stats))
         np.testing.assert_array_equal(np.concatenate([c.x_val for c in clients]), data.x[data.validation])
         np.testing.assert_array_equal(np.concatenate([c.y_val for c in clients]), data.y[data.validation])
         condition_audit.append(Scenario(key, tuple(clients), allocation, audit))

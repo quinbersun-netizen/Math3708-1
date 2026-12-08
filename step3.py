@@ -10,16 +10,21 @@ from pathlib import Path
 import numpy as np
 from sklearn.metrics import balanced_accuracy_score, roc_auc_score
 
-from skew_design import CONDITIONS, prepare_seed, scenarios
+from skew_design import CONDITIONS, LEVELS, prepare_seed, scenarios
+from step1 import SEEDS
 from step2 import CONFIG, RATES, tune
-from training import batch_lengths, fit, predict_probability
+from training import batch_lengths, fit, logits, sigmoid
 
 ROOT = Path(__file__).resolve().parent
 CACHE = ROOT / "data/step1/prepared.npz"
 OUT = ROOT / "data/step3"
 REPORT = ROOT / "progress.html"
 METHODS = ("fedavg", "central", "limit")
-METRICS = ("bacc", "auroc")
+H1_METRICS = ("bacc", "auroc")
+LOSS_METRICS = ("brier", "bce")
+METRICS = (*H1_METRICS, "bacc05", *LOSS_METRICS)
+EARLY_ROUNDS = (5, 10, 30)
+CALIBRATION_BINS = 10
 
 
 def write_csv(name, rows):
@@ -61,7 +66,7 @@ def run_case(data, scenario):
     x_test, y_test = data.x[data.test], data.y[data.test]
     if len(np.unique(y_test)) != 2:
         raise ValueError("Step 3 global test set needs both classes")
-    rows, logs, trials = [], [], []
+    rows, logs, trials, calibration = [], [], [], []
     curves = {}
     rates = {}
     for method in METHODS:
@@ -81,7 +86,15 @@ def run_case(data, scenario):
         choice = result.thresholds["pooled"]
         if choice.positive + choice.negative != len(data.validation):
             raise ValueError("Validation records were duplicated or dropped")
-        probability = predict_probability(x_test, result.parameters[0])
+        z = logits(x_test, result.parameters[0])
+        probability = sigmoid(z)
+        bin_ids = np.minimum((probability * CALIBRATION_BINS).astype(int), CALIBRATION_BINS - 1)
+        for bin_index in range(CALIBRATION_BINS):
+            take = bin_ids == bin_index
+            calibration.append(dict(seed=data.seed, condition=scenario.key, method=method, bin=bin_index,
+                                    low=bin_index / CALIBRATION_BINS, high=(bin_index + 1) / CALIBRATION_BINS,
+                                    n=int(take.sum()), probability_sum=float(probability[take].sum()),
+                                    positive=int(y_test[take].sum())))
         last = result.rounds[-1]
         all_cosines = [value for row in result.rounds for value in row["cosines"].values() if value is not None]
         negative_fraction = sum(value < 0 for value in all_cosines) / len(all_cosines) if all_cosines else None
@@ -106,10 +119,13 @@ def run_case(data, scenario):
                          val_loss=result.rounds[result.checkpoint_round]["val_loss"],
                          bacc=float(balanced_accuracy_score(y_test, probability >= choice.cutoff)),
                          auroc=float(roc_auc_score(y_test, probability)),
+                         bacc05=float(balanced_accuracy_score(y_test, probability >= 0.5)),
+                         brier=float(np.mean((probability - y_test) ** 2)),
+                         bce=float(np.mean(np.logaddexp(0, z) - y_test * z)),
                          mean_cosine=float(np.mean(all_cosines)) if all_cosines else None,
                          negative_cosine_fraction=negative_fraction))
         curves[method] = [row["val_loss"] for row in result.rounds]
-    return rows, logs, trials, curves
+    return rows, logs, trials, curves, calibration
 
 
 def stats(values):
@@ -120,8 +136,8 @@ def stats(values):
 def aggregate(runs, seeds):
     index = {(r["seed"], r["condition"], r["method"]): r for r in runs}
     gaps, summaries, grouped = [], [], []
-    for key, label, _, _ in CONDITIONS:
-        combined = dict(key=key, label=label, metrics={})
+    for key, label, family, level in CONDITIONS:
+        combined = dict(key=key, label=label, family=family, level=level, metrics={})
         for metric in METRICS:
             values = {}
             for method in METHODS:
@@ -134,9 +150,13 @@ def aggregate(runs, seeds):
                 fed = index[(seed, key, "fedavg")][metric]
                 central_base = index[(seed, "balanced", "central")][metric]
                 fed_base = index[(seed, "balanced", "fedavg")][metric]
-                increment = (central - fed) - (central_base - fed_base)
-                gaps.append(dict(seed=seed, condition=key, metric=metric, gap=central - fed,
-                                 balanced_gap=central_base - fed_base, delta_gap=increment,
+                # In every displayed gap, positive means a FedAvg disadvantage.
+                direction = -1 if metric in LOSS_METRICS else 1
+                gap = direction * (central - fed)
+                balanced_gap = direction * (central_base - fed_base)
+                increment = gap - balanced_gap
+                gaps.append(dict(seed=seed, condition=key, metric=metric, gap=gap,
+                                 balanced_gap=balanced_gap, delta_gap=increment,
                                  central_change=central - central_base, fedavg_change=fed - fed_base))
                 delta.append(increment)
                 pooled_delta.append(central - central_base)
@@ -151,12 +171,12 @@ def compare_h1(runs, gaps, seeds):
     lookup = {(r["seed"], r["condition"], r["metric"]): r["delta_gap"] for r in gaps}
     conflict = {(r["seed"], r["condition"]): r["negative_cosine_fraction"] for r in runs if r["method"] == "fedavg"}
     rows, results = [], []
-    for level, strength in (("mild", "轻度"), ("severe", "重度")):
+    for level, strength in LEVELS:
         reference = f"quantity_{level}"
         for family, family_name in (("label", "标签"), ("feature", "特征")):
             target = f"{family}_{level}"
             differences = {metric: [lookup[(seed, target, metric)] - lookup[(seed, reference, metric)] for seed in seeds]
-                           for metric in METRICS}
+                           for metric in H1_METRICS}
             differences["conflict"] = [conflict[(seed, target)] - conflict[(seed, reference)] for seed in seeds]
             comparison = dict(label=f"{strength} · {family_name} − 数量",
                               measures={metric: stats(values) | {"positive": sum(v > 1e-12 for v in values)}
@@ -169,8 +189,50 @@ def compare_h1(runs, gaps, seeds):
     return rows, results
 
 
+def convergence_summary(details, seeds):
+    index = {(row["seed"], row["key"]): row["curves"] for row in details}
+    rows, grouped = [], {}
+    for key, _, _, _ in CONDITIONS:
+        grouped[key] = []
+        for round_number in EARLY_ROUNDS:
+            current = []
+            for seed in seeds:
+                curves = index[seed, key]
+                fed, central = (curves[m][round_number] for m in ("fedavg", "central"))
+                baseline = index[seed, "balanced"]
+                gap = fed - central
+                record = dict(seed=seed, condition=key, round=round_number, fedavg_val_bce=fed,
+                              central_val_bce=central, gap=gap,
+                              delta_gap=gap - (baseline["fedavg"][round_number] - baseline["central"][round_number]))
+                current.append(record)
+            rows.extend(current)
+            grouped[key].append(dict(round=round_number, **{
+                name: stats([row[name] for row in current])
+                for name in ("fedavg_val_bce", "central_val_bce", "gap", "delta_gap")
+            }))
+    return rows, grouped
+
+
+def reliability_summary(rows):
+    pooled = {}
+    for row in rows:
+        key = row["condition"], row["method"], row["bin"]
+        counts = pooled.setdefault(key, [0, 0.0, 0])
+        counts[0] += row["n"]
+        counts[1] += row["probability_sum"]
+        counts[2] += row["positive"]
+    grouped = {key: {method: [] for method in METHODS} for key, *_ in CONDITIONS}
+    for (key, method, bin_index), (n, score_sum, positive) in pooled.items():
+        if n:
+            grouped[key][method].append(dict(bin=bin_index, n=n, mean_probability=score_sum / n,
+                                            observed_rate=positive / n))
+    return grouped
+
+
 def main():
-    publish("running", "正在构建 35 个配对条件并检查训练池、客户端配额与特征偏移。", completed=0, total=105)
+    expected_runs = len(CONDITIONS) * len(SEEDS) * len(METHODS)
+    publish("running", "正在构建四级偏斜条件并检查训练池、客户端配额与方案 A 偏移。",
+            completed=0, total=expected_runs)
     try:
         with np.load(CACHE, allow_pickle=False) as handle:
             cache = {key: handle[key] for key in ("X_raw", "y", "client", "partition", "record_id",
@@ -190,11 +252,12 @@ def main():
         ))
         print(f"Preflight complete: {len(audit)} client audit rows, before training.", flush=True)
 
-        runs, logs, trials, details = [], [], [], []
+        runs, logs, trials, details, calibration = [], [], [], [], []
         for index, (data, scenario) in enumerate(pairs):
             publish("running", f"训练前审计通过。正在运行 {scenario.key}，种子 {data.seed}。",
                     completed=len(runs), total=total)
-            current, trajectory, candidates, curves = run_case(data, scenario)
+            current, trajectory, candidates, curves, bins = run_case(data, scenario)
+            calibration.extend(bins)
             runs.extend(current)
             logs.extend(trajectory)
             trials.extend(candidates)
@@ -204,17 +267,20 @@ def main():
                                       for row in current]))
             if (index + 1) % len(seeds) == 0:
                 print(f"{scenario.key}: {len(runs)}/{total} main runs complete.", flush=True)
-        if len(runs) != total or total != 105:
+        if len(runs) != total or total != expected_runs:
             raise AssertionError("Incomplete Step 3 experiment matrix")
         gaps, summary, groups = aggregate(runs, seeds)
         comparisons, h1 = compare_h1(runs, gaps, seeds)
+        early_rows, early = convergence_summary(details, seeds)
         for name, rows in (("runs", runs), ("rounds", logs), ("trials", trials), ("gaps", gaps),
-                           ("summary", summary), ("h1", comparisons)):
+                           ("summary", summary), ("h1", comparisons), ("calibration", calibration),
+                           ("early_convergence", early_rows)):
             write_csv(f"{name}.csv", rows)
-        publish("complete", "7 种条件、5 个配对种子和 3 种训练方式均已核验。已生成测试集指标、配对差距与 H1 量化结果。",
+        publish("complete", f"{len(CONDITIONS)} 种条件、{len(seeds)} 个种子与 {len(METHODS)} 种训练方式已核验。方案 A、概率误差与早期收敛结果已更新。",
                 completed=len(runs), total=total, seeds=seeds, groups=groups, h1=h1, details=details,
                 train_n=runs[0]["train_n"], val_n=runs[0]["val_n"], test_n=runs[0]["test_n"],
-                rounds=CONFIG.rounds, rates=RATES)
+                rounds=CONFIG.rounds, rates=RATES, early=early,
+                reliability=reliability_summary(calibration))
         print(f"Finished {len(runs)} runs and {len(logs)} round logs.")
     except Exception:
         publish("failed", "Step 3 运行中断。请查看运行日志；已写入的训练前审计可单独核查。")

@@ -11,6 +11,7 @@ import numpy as np
 
 from bootstrap_eval import TestFold, draw_weights, evaluate_scope
 from skew_design import CONDITIONS, prepare_seed, scenarios
+from step1 import SEEDS
 from step2 import CONFIG, natural_clients
 from step4 import BOOTSTRAPS, BOOTSTRAP_SEED, SCOPES, summary
 from training import batch_lengths, fit, predict_probability
@@ -99,23 +100,47 @@ def controlled_replay(data, scenario, references):
                   final_coefficient_gap=float(np.linalg.norm(theta[:-1] - central_common[:-1])),
                   final_tuned_coefficient_gap=float(np.linalg.norm(theta[:-1] - central_selected[:-1])),
                   federated_rate=config.learning_rate, centralized_selected_rate=central_config.learning_rate)
-    return pair_rows, coeff_rows, metric
+    stress = extreme_label_epochs(data, scenario, config, fed, common) if key == "label_extreme" else []
+    return pair_rows, coeff_rows, metric, stress
 
 
-def mechanism_design(cache):
+def extreme_label_epochs(data, scenario, config, fed, central):
+    """Compare communication frequency at fixed total work and common learning rate."""
+    longer_local = replace(config, local_epochs=10, rounds=6)
+    runs = [(config, fed, central), (longer_local, fit(scenario.clients, "fedavg", longer_local),
+                                    fit(scenario.clients, "central", longer_local))]
+    rows = []
+    budget = fed.rounds[-1]
+    for settings, federated, pooled in runs:
+        for model in (federated, pooled):
+            end = model.rounds[-1]
+            if (end["steps"], end["samples"]) != (budget["steps"], budget["samples"]):
+                raise ValueError("Extreme-label budget mismatch")
+        fed_loss = federated.rounds[-1]["val_loss"]
+        central_loss = pooled.rounds[-1]["val_loss"]
+        delta_w = federated.parameters[0, :-1] - pooled.parameters[0, :-1]
+        rows.append(dict(seed=data.seed, local_epochs=settings.local_epochs, rounds=settings.rounds,
+                         learning_rate=settings.learning_rate, optimizer_steps=budget["steps"], samples=budget["samples"],
+                         fedavg_val_bce=fed_loss, central_val_bce=central_loss, validation_gap=fed_loss - central_loss,
+                         coefficient_gap=float(np.linalg.norm(delta_w))))
+    return rows
+
+
+def mechanism_design(cache, total):
     reference = {(int(row["seed"]), row["condition"], row["method"]): row
                  for row in read_csv("step3/runs.csv") if row["method"] in ("fedavg", "central")}
     gaps = {(int(row["seed"]), row["condition"]): float(row["delta_gap"])
             for row in read_csv("step3/gaps.csv") if row["metric"] == "bacc"}
     prepared = [prepare_seed(cache, i) for i in range(len(cache["seeds"]))]
     plans = [scenarios(data) for data in prepared]
-    pairs, coefficients, measures, report = [], [], [], []
+    pairs, coefficients, measures, report, stress = [], [], [], [], []
     for i, (key, title, _, _) in enumerate(CONDITIONS):
         publish("running", f"正在复核 {title} 的本地参数轨迹、更新余弦与最终回归系数。",
-                completed=i * len(prepared), total=75)
+                completed=i * len(prepared), total=total)
         current_pairs, current_coefficients, current_measures = [], [], []
         for data, plan in zip(prepared, plans, strict=True):
-            pair_rows, coeff_rows, measure = controlled_replay(data, plan[i], reference)
+            pair_rows, coeff_rows, measure, stress_rows = controlled_replay(data, plan[i], reference)
+            stress.extend(stress_rows)
             current_pairs.extend(pair_rows)
             current_coefficients.extend(coeff_rows)
             current_measures.append(measure | {"step3_delta_gap_bacc": gaps[data.seed, key]})
@@ -141,9 +166,17 @@ def mechanism_design(cache):
     write_csv("drift_pairs", pairs)
     write_csv("coefficients", coefficients)
     write_csv("mechanism_summary", measures)
+    write_csv("extreme_label_epochs", stress)
     r = float(np.corrcoef([row["negative_update_fraction"] for row in measures],
                           [row["step3_delta_gap_bacc"] for row in measures])[0, 1])
-    return report, r
+    stress_summary = [
+        dict(local_epochs=e, rounds=60 // e, **{
+            name: summary([row[name] for row in stress if row["local_epochs"] == e])
+            for name in ("validation_gap", "coefficient_gap")
+        })
+        for e in (2, 10)
+    ]
+    return report, r, stress_summary
 
 def ablation_fit(cache, index, rates, step4_predictions):
     seed = int(cache["seeds"][index])
@@ -220,7 +253,7 @@ def assess_ablation(folds, weights, diagnostics, site, label):
     return seed_rows, summaries, contrasts
 
 
-def ablation_design(cache):
+def ablation_design(cache, controlled, total):
     rates = {int(row["seed"]): float(row["learning_rate"])
              for row in read_csv("step4/training.csv") if row["method"] == "fedavg"}
     reference = {(int(row["seed"]), row["record_id"]): row
@@ -228,7 +261,7 @@ def ablation_design(cache):
     folds, diagnostics, prediction_rows = [], [], []
     for i, seed in enumerate(cache["seeds"]):
         publish("running", f"机制回放完成。正在运行真实医院种子 {seed} 的 8 种本地 epoch 与聚合配置。",
-                completed=35 + i * len(SETTINGS), total=75)
+                completed=controlled + i * len(SETTINGS), total=total)
         fold, entries, records = ablation_fit(cache, i, rates, reference)
         folds.append(fold)
         diagnostics.append(entries)
@@ -236,7 +269,7 @@ def ablation_design(cache):
         print(f"Natural-site sensitivity seed {seed}: {len(entries)} configurations.", flush=True)
 
     publish("running", "消融训练结束。正在用共享的记录权重计算各配置和权重差异的配对 95% 区间。",
-            completed=75, total=75)
+            completed=total, total=total)
     weights, discarded = draw_weights(folds, BOOTSTRAPS, BOOTSTRAP_SEED)
     per_seed, group_rows, contrast_rows, report = [], [], [], []
     for site, label in SCOPES:
@@ -253,19 +286,23 @@ def ablation_design(cache):
 
 
 def main():
-    publish("running", "正在载入受控偏斜与真实医院阶段的固定划分及已有验证选参。", completed=0, total=75)
+    controlled = len(CONDITIONS) * len(SEEDS)
+    natural = len(SETTINGS) * len(SEEDS)
+    total = controlled + natural
+    publish("running", "正在载入扩展后的受控偏斜、真实医院固定划分及已有验证选参。", completed=0, total=total)
     try:
         with np.load(CACHE, allow_pickle=False) as handle:
             cache = {key: handle[key] for key in ("X", "X_raw", "y", "client", "partition", "record_id",
                                                   "seeds", "feature_names", "scaled_feature_names")}
         OUT.mkdir(parents=True, exist_ok=True)
-        mechanisms, correlation = mechanism_design(cache)
-        ablation, discarded = ablation_design(cache)
+        mechanisms, correlation, stress = mechanism_design(cache, total)
+        ablation, discarded = ablation_design(cache, controlled, total)
         publish("complete", "客户端更新热力图、回归系数对比、固定预算消融和配对区间均已生成。",
-                completed=75, total=75, controlled_runs=len(CONDITIONS) * len(cache["seeds"]),
-                natural_runs=len(SETTINGS) * len(cache["seeds"]), bootstraps=BOOTSTRAPS,
-                discarded=discarded, mechanisms=mechanisms, correlation=correlation, ablation=ablation)
-        print(f"Step 5 complete: 35 controlled replays and 40 natural-hospital configurations; {discarded} draws discarded.")
+                completed=total, total=total, controlled_runs=controlled,
+                natural_runs=natural, bootstraps=BOOTSTRAPS, discarded=discarded, mechanisms=mechanisms,
+                correlation=correlation, ablation=ablation, stress=stress)
+        print(f"Step 5 complete: {controlled} controlled replays and {natural} natural-hospital fits; "
+              f"{discarded} draws discarded.")
     except Exception:
         publish("failed", "Step 5 核验中断。请查看运行日志。")
         raise
