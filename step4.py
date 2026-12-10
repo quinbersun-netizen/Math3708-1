@@ -10,12 +10,13 @@ from pathlib import Path
 import numpy as np
 
 from bootstrap_eval import TestFold, draw_weights, evaluate_scope
+from classification import FIXED_RESULTS, THRESHOLD, classify
 from step2 import CLIENT_NAMES, CONFIG, assert_matched_budget, natural_clients, tune
 from training import logits, sigmoid
 
 ROOT = Path(__file__).resolve().parent
 CACHE = ROOT / "data/step1/prepared.npz"
-OUT = ROOT / "data/step4"
+OUT = FIXED_RESULTS / "step4"
 REPORT = ROOT / "progress.html"
 METHODS = ("fedavg", "central", "local")
 SCOPES = tuple(enumerate(CLIENT_NAMES)) + ((None, "合并测试集"),)
@@ -58,9 +59,7 @@ def train_fold(data, index):
     part, y, sites = data["partition"][index], data["y"], data["client"]
     test = part == 2
     probabilities = np.empty((len(METHODS), test.sum()))
-    predictions = np.empty((len(METHODS), test.sum()), dtype=np.int8)
-    thresholds = np.empty_like(probabilities)
-    validation_losses, scope_thresholds, training = {}, {}, []
+    validation_losses, training = {}, []
     for m, method in enumerate(METHODS):
         rate, fit = results[method]
         total_validation_loss, total_validation = 0.0, 0
@@ -68,19 +67,14 @@ def train_fold(data, index):
             site = client.client
             mask = sites[test] == site
             theta = fit.parameters[i] if method == "local" else fit.parameters[0]
-            cutoff = fit.thresholds[site if method == "local" else "pooled"].cutoff
             probability = sigmoid(logits(x[test][mask], theta))
             probabilities[m, mask] = probability
-            predictions[m, mask] = probability >= cutoff
-            thresholds[m, mask] = cutoff
             z = logits(client.x_val, theta)
             losses = np.logaddexp(0, z) - client.y_val * z
             total_validation_loss += float(losses.sum())
             total_validation += len(losses)
             validation_losses[site, method] = float(losses.mean())
-            scope_thresholds[site, method] = cutoff
         validation_losses[None, method] = total_validation_loss / total_validation
-        scope_thresholds[None, method] = None if method == "local" else fit.thresholds["pooled"].cutoff
         finish = fit.rounds[-1]
         training.append(dict(seed=seed, method=method, learning_rate=rate, batch_size=config.batch_size,
                              l2=config.l2, rounds=config.rounds, local_epochs=config.local_epochs,
@@ -89,13 +83,14 @@ def train_fold(data, index):
         if abs(finish["val_loss"] - validation_losses[None, method]) > 1e-12:
             raise AssertionError("Pooled validation cross-entropy mismatch")
 
-    fold = TestFold(seed, data["record_id"][test], sites[test], y[test], probabilities, predictions)
+    fold = TestFold(seed, data["record_id"][test], sites[test], y[test], probabilities)
+    predictions = classify(probabilities)
     detail = [dict(seed=seed, client=int(site), record_id=record, y=int(label), method=method,
-                   probability=float(probabilities[m, i]), threshold=float(thresholds[m, i]),
+                   probability=float(probabilities[m, i]), threshold=THRESHOLD,
                    prediction=int(predictions[m, i]))
               for i, (record, site, label) in enumerate(zip(fold.ids, fold.site, fold.y, strict=True))
               for m, method in enumerate(METHODS)]
-    return fold, validation_losses, scope_thresholds, training, detail
+    return fold, validation_losses, training, detail
 
 
 def summary(values, draws=None, alpha=ALPHA):
@@ -123,7 +118,7 @@ def judgement(gains, resolution):
     return "uncertain"
 
 
-def assess_scope(folds, weights, site, name, losses, thresholds):
+def assess_scope(folds, weights, site, name, losses):
     points, resamples, counts = evaluate_scope(folds, weights, site)
     flip_steps = [steps(p, n) for p, n in counts]
     resolution = max(s for pair in flip_steps for s in pair if s is not None)
@@ -134,7 +129,7 @@ def assess_scope(folds, weights, site, name, losses, thresholds):
                                 delta_neg=dneg, delta_bacc=float(bacc_gain) if np.isfinite(bacc_gain) else None))
         for m, method in enumerate(METHODS):
             row = dict(seed=fold.seed, hospital=name, method=method, positive=p, negative=n, delta_pos=dpos,
-                       delta_neg=dneg, threshold=thresholds[i][site, method], val_loss=losses[i][site, method])
+                       delta_neg=dneg, threshold=THRESHOLD, val_loss=losses[i][site, method])
             row.update({metric: float(values[m]) if np.isfinite(values[m]) else None for metric, values in point.items()})
             scope_metrics.append(row)
 
@@ -152,6 +147,8 @@ def assess_scope(folds, weights, site, name, losses, thresholds):
 
     bootstrap_gain = np.mean([row["bacc"][:, 0] - row["bacc"][:, 2] for row in resamples], axis=0)
     gain = summary([row["delta_bacc"] for row in scope_gains], bootstrap_gain)
+    central_gap = summary([row["bacc"][0] - row["bacc"][1] for row in points],
+                          np.mean([row["bacc"][:, 0] - row["bacc"][:, 1] for row in resamples], axis=0))
     pos, neg = zip(*counts, strict=True)
     step_pos, step_neg = zip(*flip_steps, strict=True)
 
@@ -167,7 +164,7 @@ def assess_scope(folds, weights, site, name, losses, thresholds):
                        resolution=resolution if gain["mean"] is not None else None,
                        **gain, judgement=judgement(gain, resolution))
     return dict(metrics=scope_metrics, gains=scope_gains, gain_summary=gain_record, metric_summary=metric_summary,
-                report_metrics=report_metrics, bootstrap=bootstrap_gain)
+                report_metrics=report_metrics, bootstrap=bootstrap_gain, central_gap=dict(hospital=name, **central_gap))
 
 
 def compare_hospitals(reports):
@@ -185,45 +182,48 @@ def compare_hospitals(reports):
     return comparisons
 
 
+def save_evaluation(folds, losses, training, prediction_rows):
+    publish("running", "正在进行 1,000 次按医院与标签分层的记录级配对 Bootstrap。", completed=len(folds), total=6)
+    weights, rejected = draw_weights(folds, BOOTSTRAPS, BOOTSTRAP_SEED)
+    reports = [assess_scope(folds, weights, site, name, losses) for site, name in SCOPES]
+    comparisons = compare_hospitals(reports[:-1])
+    OUT.mkdir(parents=True, exist_ok=True)
+    for filename, collection in (("metrics", "metrics"), ("gains", "gains"), ("site_summary", "metric_summary")):
+        write_csv(filename, [row for report in reports for row in report[collection]])
+    write_csv("gain_summary", [r["gain_summary"] for r in reports])
+    write_csv("central_comparison", [r["central_gap"] for r in reports])
+    write_csv("h2", comparisons)
+    write_csv("predictions", prediction_rows)
+    write_csv("training", training)
+    write_csv("bootstrap_gains", [
+        dict(replicate=i + 1, **{name: float(r["bootstrap"][i]) if np.isfinite(r["bootstrap"][i]) else None
+             for r, name in zip(reports, ("cleveland", "hungarian", "switzerland", "long_beach_va", "pooled"), strict=True)})
+        for i in range(BOOTSTRAPS)
+    ])
+    publish("complete", "五次真实医院配对划分和 1,000 次 Bootstrap 已完成。已生成逐院指标、协作收益森林图与 H2 院间对比。",
+            completed=6, total=6, seeds=[fold.seed for fold in folds], models=len(training), bootstrap=BOOTSTRAPS,
+            rejected=rejected, scopes=[dict(gain=r["gain_summary"], metrics=r["report_metrics"]) for r in reports],
+            h2=comparisons)
+    print(f"Step 4 complete: {len(training)} method runs, {BOOTSTRAPS} valid resamples, {rejected} discarded draws.")
+
+
 def main():
     publish("running", "正在恢复原始医院归属并核对五次训练、验证与测试集划分。", completed=0, total=6)
     try:
         with np.load(CACHE, allow_pickle=False) as file:
             data = {key: file[key] for key in ("X", "y", "client", "partition", "seeds", "record_id")}
-        folds, losses, thresholds, training, prediction_rows = [], [], [], [], []
+        folds, losses, training, prediction_rows = [], [], [], []
         for i, seed in enumerate(data["seeds"]):
             publish("running", f"正在训练并锁定种子 {seed} 的三种方法，随后生成同一测试记录上的配对预测。",
                     completed=i, total=6)
-            fold, per_scope_loss, cutoffs, budget, predicted = train_fold(data, i)
+            fold, per_scope_loss, budget, predicted = train_fold(data, i)
             folds.append(fold)
             losses.append(per_scope_loss)
-            thresholds.append(cutoffs)
             training.extend(budget)
             prediction_rows.extend(predicted)
             print(f"Seed {seed}: all three methods matched and evaluated.", flush=True)
 
-        publish("running", "五次配对训练完成。正在进行 1,000 次按医院与标签分层的记录级 Bootstrap。",
-                completed=len(folds), total=6)
-        weights, rejected = draw_weights(folds, BOOTSTRAPS, BOOTSTRAP_SEED)
-        reports = [assess_scope(folds, weights, site, name, losses, thresholds) for site, name in SCOPES]
-        comparisons = compare_hospitals(reports[:-1])
-        OUT.mkdir(parents=True, exist_ok=True)
-        for filename, collection in (("metrics", "metrics"), ("gains", "gains"), ("site_summary", "metric_summary")):
-            write_csv(filename, [row for report in reports for row in report[collection]])
-        write_csv("gain_summary", [r["gain_summary"] for r in reports])
-        write_csv("h2", comparisons)
-        write_csv("predictions", prediction_rows)
-        write_csv("training", training)
-        write_csv("bootstrap_gains", [
-            dict(replicate=i + 1, **{name: float(r["bootstrap"][i]) if np.isfinite(r["bootstrap"][i]) else None
-                 for r, name in zip(reports, ("cleveland", "hungarian", "switzerland", "long_beach_va", "pooled"), strict=True)})
-            for i in range(BOOTSTRAPS)
-        ])
-        publish("complete", "五次真实医院配对划分和 1,000 次 Bootstrap 已完成。已生成逐院指标、协作收益森林图与 H2 院间对比。",
-                completed=6, total=6, seeds=data["seeds"].tolist(), models=len(training), bootstrap=BOOTSTRAPS,
-                rejected=rejected, scopes=[dict(gain=r["gain_summary"], metrics=r["report_metrics"]) for r in reports],
-                h2=comparisons)
-        print(f"Step 4 complete: {len(training)} method runs, {BOOTSTRAPS} valid resamples, {rejected} discarded draws.")
+        save_evaluation(folds, losses, training, prediction_rows)
     except Exception:
         publish("failed", "Step 4 核验中断。请查看运行日志。")
         raise

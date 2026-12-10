@@ -43,18 +43,9 @@ class Budget:
     samples: int = 0
 
 
-@dataclass(frozen=True)
-class Threshold:
-    cutoff: float
-    balanced_accuracy: float | None
-    positive: int
-    negative: int
-
-
 @dataclass
 class FitResult:
     parameters: np.ndarray
-    thresholds: dict[int | str, Threshold]
     rounds: list[dict]
     checkpoint_round: int
     stop_reason: str
@@ -79,30 +70,6 @@ def gradient(x, y, parameters, l2):
 
 def predict_probability(x, parameters):
     return sigmoid(logits(x, parameters))
-
-
-def choose_threshold(probability, y):
-    """Maximize validation BAcc. Ties go closest to 0.5, then to the lower threshold."""
-    probability = np.asarray(probability, dtype=np.float64)
-    y = np.asarray(y)
-    if (probability.ndim != 1 or probability.shape != y.shape or not len(y)
-            or not np.isfinite(probability).all() or np.any((probability < 0) | (probability > 1))
-            or not np.isin(y, [0, 1]).all()):
-        raise ValueError("Threshold selection needs paired binary labels and finite probabilities")
-    positive = int(y.sum())
-    negative = len(y) - positive
-    if not positive or not negative:
-        return Threshold(0.5, None, positive, negative)
-
-    # For p >= cutoff, classifications can change only at an observed probability.
-    cutoffs = np.unique(np.r_[0.5, probability, np.nextafter(probability.max(), np.inf)])
-    prediction = probability[None, :] >= cutoffs[:, None]
-    true_positive = prediction[:, y == 1].sum(axis=1)
-    true_negative = (~prediction[:, y == 0]).sum(axis=1)
-    scores = true_positive * negative + true_negative * positive
-    tied = cutoffs[scores == scores.max()]
-    cutoff = tied[np.argmin(np.abs(tied - 0.5))]
-    return Threshold(float(cutoff), float(scores.max() / (2 * positive * negative)), positive, negative)
 
 
 def batch_lengths(n, size):
@@ -185,12 +152,12 @@ def fit(clients, method, config, *, initial=None, keep_trajectory=False,
         per_client = parameters if method == "local" else np.repeat(parameters, len(clients), axis=0)
         scores = validation_logits(clients, per_client)
         loss = sum(np.sum(np.logaddexp(0, z) - c.y_val * z) for c, z in zip(clients, scores))
-        return float(loss / sum(len(c.y_val) for c in clients)), scores
+        return float(loss / sum(len(c.y_val) for c in clients))
 
     history = []
     trajectory = [parameters.copy()] if keep_trajectory else []
     local_parameters = []
-    best_loss, _ = validation(parameters)
+    best_loss = validation(parameters)
     best_round, best = 0, parameters.copy()
     plateau_loss, plateau_round = best_loss, 0
     history.append(dict(round=0, steps=0, samples=0, equivalent_epochs=0.0,
@@ -218,7 +185,7 @@ def fit(clients, method, config, *, initial=None, keep_trajectory=False,
                 local_parameters.append(local.copy())
             parameters = local if method == "local" else (weights @ local)[None, :]
 
-        val_loss, _ = validation(parameters)
+        val_loss = validation(parameters)
         if not np.isfinite(parameters).all() or not np.isfinite(val_loss):
             raise FloatingPointError(f"Non-finite training result at round {round_number}")
         present = [value for value in cosines.values() if value is not None]
@@ -239,9 +206,5 @@ def fit(clients, method, config, *, initial=None, keep_trajectory=False,
 
     if config.patience is None:
         best_round, best = history[-1]["round"], parameters
-    _, scores = validation(best)
-    groups = (zip((c.client for c in clients), scores, (c.y_val for c in clients)) if method == "local"
-              else [("pooled", np.concatenate(scores), np.concatenate([c.y_val for c in clients]))])
-    thresholds = {key: choose_threshold(sigmoid(z), y) for key, z, y in groups}
-    return FitResult(best, thresholds, history, best_round, stop, trajectory, local_parameters)
+    return FitResult(best, history, best_round, stop, trajectory, local_parameters)
 

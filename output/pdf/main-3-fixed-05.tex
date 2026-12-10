@@ -1,0 +1,311 @@
+% !TeX program = xelatex
+% 使用 XeLaTeX 编译两次，以更新交叉引用。
+\documentclass[UTF8,a4paper,11pt,fontset=fandol]{ctexart}
+\usepackage[left=17mm,right=17mm,top=17mm,bottom=17mm,headheight=15pt,headsep=5mm]{geometry}
+\usepackage{amsmath,amssymb,booktabs,float}
+\usepackage[hidelinks]{hyperref}
+
+\hypersetup{
+  pdftitle={数据偏斜如何影响跨医院的联邦平均（FedAvg）？},
+  pdfauthor={罗之泓、孙启维、王韬哲、蔡天傲}
+}
+\makeatletter
+\newcommand{\ps@report}{%
+  \def\@oddhead{\vbox{\hbox to\textwidth{\small
+    MATH 3708 大数据分析\hfil
+    第 1 组：罗之泓、孙启维、王韬哲、蔡天傲 \enspace|\enspace 中期报告}%
+    \vskip 2pt\hrule height 0.4pt}}%
+  \let\@evenhead\@oddhead
+  \def\@oddfoot{\hfil\small\thepage\hfil}%
+  \let\@evenfoot\@oddfoot
+}
+\makeatother
+\pagestyle{report}
+\ctexset{
+  section={format=\large\bfseries,beforeskip=1.3ex,afterskip=0.8ex},
+  subsection={format=\normalsize\bfseries,beforeskip=1.0ex,afterskip=0.5ex}
+}
+\linespread{1.2}
+\setlength{\parskip}{0.12em}
+\setlength{\tabcolsep}{6pt}
+\setlength{\intextsep}{6pt plus 1pt minus 1pt}
+\setlength{\textfloatsep}{8pt plus 1pt minus 1pt}
+\renewcommand{\arraystretch}{1.08}
+\setlength{\abovecaptionskip}{2pt}
+\setlength{\belowcaptionskip}{3pt}
+\newcommand{\bacc}{\mathrm{BAcc}}
+\newcommand{\bce}{\mathrm{BCE}}
+\newcommand{\pNA}{\textemdash}
+
+\begin{document}
+\fontsize{10.5pt}{12.0pt}\selectfont
+
+\begin{center}
+  {\LARGE\bfseries 数据偏斜如何影响跨医院的联邦平均（FedAvg）？\par}
+\end{center}
+
+\section{研究问题、动机与方案}
+
+在多中心临床疾病预测中，隐私保护与医疗数据治理限制了各医院共享原始电子病历。联邦平均（FedAvg）允许各医院在本地训练，由服务器聚合模型参数\cite{fedavg}，但各医院训练集的统计异质性（Non-IID）可能影响全局模型。
+
+数量偏斜指各医院病例规模不同，例如综合医院与专科诊所的收治量差异，直接影响 FedAvg 的聚合权重。标签偏斜指各医院阳性率不同，例如转诊机制可能使阳性病例集中于特定医院，改变本地训练的类别比例。特征偏斜指各医院特征分布不同，例如仪器或试剂定标差异可能造成系统性测量偏移，进而影响模型在其他医院的预测表现\cite{fedbn}。
+
+真实医院中三类偏斜可能同时存在，难以区分各自的影响。本研究借鉴 NIID-Bench 的受控实验设计\cite{niidbench}，在 FLamby 的 Fed-Heart-Disease 基准上开展两阶段实验\cite{flamby}。阶段一分别改变三类偏斜的强度，以均衡条件为参照，考察 FedAvg 的训练动态与预测表现（Q1）；阶段二恢复四院原始归属，在相同计算预算下比较 FedAvg、集中式训练与单院独立训练（Local-only），检验各医院的协作收益是否存在可辨别差异（Q2）。
+
+\subsection{数据集、模型与预算对齐}
+
+数据来自 FLamby 的 Fed-Heart-Disease 基准与 UCI Heart Disease\cite{flamby,uci}。按 FLamby 清洗口径，920 条原始记录中保留 740 条，编码后得到 13 维特征，四院样本构成见表~\ref{tab:cohort}。
+
+两阶段共用 5 次固定随机划分，训练集、验证集和测试集分别包含 445、148 和 147 条样本（约 60\%、20\%、20\%）。标准化参数仅由相应阶段的训练集拟合，验证集用于学习率选取与长程集中式参照的检查点选取，测试集用于最终评估。
+
+\begin{table}[H]
+\centering\small
+\caption{四家医院清洗后的样本构成}
+\label{tab:cohort}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+医院 & 总样本数 & 阳性数 & 阴性数 & 阳性率 \\
+\midrule
+Cleveland     & 303 & 139 & 164 & 45.9\% \\
+Hungarian     & 261 &  98 & 163 & 37.5\% \\
+Switzerland   &  46 &  45 &   1 & 97.8\% \\
+Long Beach VA & 130 & 101 &  29 & 77.7\% \\
+\midrule
+合计 & 740 & 383 & 357 & 51.8\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+模型采用 \(L_2\) 正则化逻辑回归，取 \(\lambda=0.01\)。设第 \(i\) 条样本的特征为 \(x_i\in\mathbb{R}^{13}\)，标签为 \(y_i\in\{0,1\}\)，模型参数为 \(\theta=(w,b)\)，预测阳性概率为 \(p_i=[1+\exp(-(w^\top x_i+b))]^{-1}\)。在 \(m\) 条训练样本上求解
+\begin{equation}
+  \min_{w,b}\ L(w,b)
+  =-\frac{1}{m}\sum_{i=1}^{m}
+  \bigl[y_i\log p_i+(1-y_i)\log(1-p_i)\bigr]
+  +\frac{\lambda}{2}\lVert w\rVert_2^2 .
+  \label{eq:objective}
+\end{equation}
+模型采用小批量随机梯度下降（批大小上限为 32）。学习率从 \(0.025,0.075,0.15\) 中按固定预算结束时的合并验证集 BCE 最小选取，所有训练方法及敏感性配置统一采用固定分类阈值 \(\tau=0.5\)，当 \(p_i\geq0.5\) 时预测为阳性，否则预测为阴性。
+
+设客户端数为 \(K=4\)，第 \(k\) 个客户端的训练样本量为 \(n_k\)。第 \(t\) 轮通信中，各客户端从全局参数 \(\theta^{(t)}\) 出发，经 \(E\) 个本地训练轮次（epoch）得到 \(\theta_k^{(t+1)}\)。服务器按样本占比聚合，得到全局参数
+\begin{equation}
+  \theta^{(t+1)}
+  =\sum_{k=1}^{K}\frac{n_k}{\sum_{j=1}^{K}n_j}\,
+   \theta_k^{(t+1)} .
+  \label{eq:fedavg}
+\end{equation}
+
+常规配置为本地训练轮次 \(E=2\)、通信轮数 \(T=30\)，等效总轮次 \(ET=60\)。集中式训练与 FedAvg 在批大小分布、优化器总更新步数和累计样本访问量上保持一致，阶段一为 960 步和 \(26\,400\) 次，阶段二为 900 步和 \(26\,700\) 次。下文将预算对齐的集中式对照简称为集中式。
+
+\newpage
+\subsection{四级偏斜设计与可比性控制}
+
+阶段一在每次划分中选取 440 条训练样本（228 条阳性），各条件共用同一批样本及相同的验证集、测试集。三类偏斜各设三档，连同均衡基准共十种条件（表~\ref{tab:design}）。均衡基准下每端 110 条样本，其中 57 条为阳性。
+
+\begin{table}[H]
+\centering\small
+\caption{受控实验的四级偏斜设置}
+\label{tab:design}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+偏斜维度 & 均衡（基准） & 轻度 & 重度 & 极度 \\
+\midrule
+数量偏斜（样本份额，\%） & 25/25/25/25 & 40/30/20/10 & 55/25/15/5 & 70/18/9/3 \\
+标签偏斜（偏移幅度 \(\alpha_y\)） & 0 & 0.15 & 0.30 & 0.47 \\
+特征偏斜（偏移幅度 \(\alpha_x\)） & 0 & 0.5 & 1.0 & 2.0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{itemize}
+  \setlength{\itemsep}{0pt}
+  \setlength{\parsep}{0pt}
+  \item 数量偏斜：按目标份额重新分配训练样本，使各客户端阳性率接近总体阳性率。
+  \item 标签偏斜：固定各客户端样本数与总阳性数，各端目标阳性率为总体阳性率（约 51.8\%）加上对应偏移量：\(\alpha_y(-1,-\tfrac{1}{3},\tfrac{1}{3},1)\)。
+  \item 特征偏斜：沿用均衡基准的分组，对标准化后的年龄、静息血压、胆固醇、最大心率及 ST 段压低施加客户端偏移。偏移由幅度 \(\alpha_x\)（以训练集标准差为单位）与列均值为零的固定模式矩阵确定，总体特征均值保持不变。偏移仅施加于训练集，验证集和测试集保留无偏移分布。
+\end{itemize}
+
+\section{目前进度、阶段性成果与预期成果}
+
+目前已完成数据审计、训练器核验、两阶段主实验及机制分析，后续将开展敏感性复核与终期可视化。均衡全批量核验中，FedAvg 与集中式参数轨迹的最大绝对差为 \(2.22\times10^{-16}\)，低于 \(10^{-6}\) 的验收阈值。阶段一完成 \(10\times5\times3=150\) 组主实验，训练模式包括 FedAvg、集中式及长程集中式参照，后者用于考察增加训练预算后的模型表现。
+
+平衡准确率 \(\bacc=\tfrac12[\mathrm{TP}/(\mathrm{TP}+\mathrm{FN})+\mathrm{TN}/(\mathrm{TN}+\mathrm{FP})]\) 为两类召回率的均值，使用固定阈值 \(0.5\) 形成的预测标签。AUROC（受试者工作特征曲线下面积）、Brier 分数和二元交叉熵（BCE）使用原始预测概率，后两项越低越好。
+
+\subsection{阶段一：单一偏斜对概率预测与早期收敛的影响}
+\label{sec:controlled}
+
+特征偏斜加重时，FedAvg 与集中式的测试集 Brier 分数及 BCE 均逐档上升，AUROC 小幅下降（表~\ref{tab:features}）。从均衡到极度档，两者 BCE 分别上升约 0.0168 和 0.0155。集中式出现幅度相近的误差增量，表明该趋势主要与训练集和测试集之间的域偏移有关。
+
+\begin{table}[H]
+\centering\small
+\caption{特征偏斜下的测试集概率误差与 AUROC（五次划分均值）}
+\label{tab:features}
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+ & \multicolumn{3}{c}{FedAvg} & \multicolumn{3}{c@{}}{集中式} \\
+\cmidrule(lr){2-4}\cmidrule(l){5-7}
+档位 & Brier & BCE & AUROC（\%） & Brier & BCE & AUROC（\%） \\
+\midrule
+均衡 & 0.1398 & 0.4394 & 88.06 & 0.1379 & 0.4330 & 88.23 \\
+轻度 & 0.1404 & 0.4408 & 88.02 & 0.1386 & 0.4345 & 88.19 \\
+重度 & 0.1426 & 0.4465 & 87.83 & 0.1409 & 0.4401 & 87.87 \\
+极度 & 0.1465 & 0.4562 & 87.29 & 0.1441 & 0.4485 & 87.37 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+记 \(g_{s,t}=L^{\mathrm F}_{s,t}-L^{\mathrm C}_{s,t}\) 为条件 \(s\) 在预算检查点 \(t\) 下 FedAvg 与集中式的验证集 BCE 差。各检查点的优化器累计更新步数与样本访问量均在两种方法间对齐。
+
+\begin{table}[H]
+\centering\small
+\caption{不同预算检查点的验证集 BCE 差 \(g_{s,t}\)（五次划分均值）}
+\label{tab:gaps}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+条件 & 第 5 轮 & 第 10 轮 & 第 30 轮 \\
+\midrule
+均衡基准     & 0.03289 & 0.02104 & 0.00796 \\
+极度数量偏斜 & 0.01295 & 0.00807 & 0.00478 \\
+极度特征偏斜 & 0.03598 & 0.02388 & 0.00911 \\
+极度标签偏斜 & 0.03940 & 0.02440 & 0.01049 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\newpage
+\subsection{研究问题 Q1 汇总：三类偏斜的差异化影响}
+
+由表~\ref{tab:gaps} 可见，各条件的损失差随训练推进而收窄；极度数量偏斜下的损失差低于均衡基准，极度标签偏斜和极度特征偏斜下则高于均衡基准。
+
+表~\ref{tab:q1} 汇总了 FedAvg 相对同次划分均衡基准的变化。各条件统一按 \(\Delta\bacc_s=\tfrac{100}{5}\sum_{i=1}^{5}[\bacc_{s,i}(0.5)-\bacc_{0,i}(0.5)]\) 计算，单位为百分点。数量偏斜三档依次下降 0.30、0.75、0.99 个百分点，FedAvg 由均衡时领先集中式 1.38 个百分点转为三档均落后。标签偏斜的终局 BAcc 变化较小，极度档的早期损失差增大，客户端更新冲突更频繁。特征偏斜三档的 BAcc 均低于均衡基准，BCE 逐档上升。
+
+\begin{table}[H]
+\centering\small
+\caption{FedAvg 测试集指标相对均衡基准的配对均值变化}
+\label{tab:q1}
+\begin{tabular}{@{}lrrr@{\qquad}rrr@{}}
+\toprule
+ & \multicolumn{3}{c}{BAcc 变化（百分点）} & \multicolumn{3}{c@{}}{BCE 变化} \\
+\cmidrule(lr){2-4}\cmidrule(l){5-7}
+偏斜类型 & 轻度 & 重度 & 极度 & 轻度 & 重度 & 极度 \\
+\midrule
+数量偏斜 & \(-0.30\) & \(-0.75\) & \(-0.99\) & \(-0.00058\) & \(-0.00380\) & \(-0.00171\) \\
+标签偏斜 & \(0.00\) & \(+0.01\) & \(+0.29\) & \(-0.00006\) & \(+0.00014\) & \(+0.00189\) \\
+特征偏斜 & \(-1.02\) & \(-0.90\) & \(-0.97\) & \(+0.00142\) & \(+0.00714\) & \(+0.01682\) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{阶段二：真实医院上的协作收益与研究问题 Q2 检验}
+
+阶段二保留全部 740 条样本及其原始医院归属。FedAvg 与集中式各训练一个全局模型。Local-only 仅用本院训练集拟合，在本院测试集评估，并汇集四院预测用于合并评估。四个单院模型共用按合并验证集 BCE 选取的学习率。逐院与合并评价均用固定阈值 \(0.5\)。三种方法的总更新步数和累计样本访问量一致（Local-only 按四院合计）。
+
+\begin{table}[H]
+\centering\small
+\caption{真实医院合并测试集上的模型表现（五次划分均值）}
+\label{tab:pooled}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+方法 & BAcc（\%） & AUROC（\%） & Brier \\
+\midrule
+FedAvg     & 79.74 & 88.23 & 0.1390 \\
+集中式     & 80.01 & 88.15 & 0.1378 \\
+Local-only & 80.15 & 88.82 & 0.1365 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+合并测试集上，Local-only 的 BAcc 和 AUROC 最高，Brier 最低。按未舍入数值计算，FedAvg 的 BAcc 分别比集中式和 Local-only 低 0.27 和 0.41 个百分点。定义协作收益为 \(\Delta\bacc=\bacc_{\mathrm{FedAvg}}-\bacc_{\mathrm{Local}}\)，采用 \(1\,000\) 次按医院与标签分层的记录级配对 Bootstrap 估计区间。
+
+设测试集阳性、阴性样本数为 \(P,N\)，对应单样本翻转步长为 \(1/(2P)\) 和 \(1/(2N)\)。若配对 95\% 区间下限超过五次划分中的最大步长，则判为稳健正收益。
+
+\begin{table}[H]
+\centering\small
+\caption{协作收益及单样本翻转步长}
+\label{tab:gains}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+医院 & 测试集 \(P/N\) & 最大步长 & 收益均值 \(\pm\) SD & 配对 95\% 区间 \\
+\midrule
+Cleveland     & \(28/32\) & 1.79 & \(+1.21\pm3.70\) & \([-2.28,\,4.92]\) \\
+Hungarian     & \(19\text{--}20/32\text{--}33\) & 2.63 & \(-1.01\pm4.90\) & \([-4.70,\,2.91]\) \\
+Switzerland   & \(9/0\) & \pNA & \pNA & \pNA \\
+Long Beach VA & \(20/6\) & 8.33 & \(+12.00\pm10.78\) & \([-0.14,\,23.01]\) \\
+\midrule
+四院合并 & \(76\text{--}77/70\text{--}71\) & 0.71 & \(-0.41\pm3.09\) & \([-2.89,\,2.09]\) \\
+\bottomrule
+\end{tabular}\par
+\smallskip
+{\footnotesize 步长、收益、标准差与区间均以百分点计。SD 为五次划分的样本标准差。\par}
+\end{table}
+
+三个可估计医院及四院合并的收益区间均包含 0。Long Beach VA 的点估计最高、区间最宽。三组可估计的院间两两比较经 Bonferroni 校正后区间均包含 0，目前尚无充分统计证据表明各院的协作收益存在可辨别差异。
+
+\newpage
+\subsection{机制分析：客户端漂移与关键超参数对照}
+\label{sec:mechanism}
+
+以客户端实际更新 \(u_k^{(t)}=\theta_k^{(t+1)}-\theta^{(t)}\) 的余弦相似度衡量更新方向的一致性，负余弦表示更新方向冲突。标签偏斜从均衡增至极度时，平均更新余弦由 0.049 降至 \(-0.243\)，负余弦更新对占比由 49.78\% 增至 65.00\%。
+
+在极度标签偏斜下，保持 \(ET=60\) 与学习率相同，将本地训练轮次由 2 增至 10、通信轮数由 30 减至 6，FedAvg 相对于集中式的终局验证集 BCE 差由 \(0.0105\pm0.0052\) 增至 \(0.0170\pm0.0057\)，两种方法最终特征权重（不含截距）的 \(L_2\) 距离由 \(0.526\pm0.055\) 增至 \(0.644\pm0.072\)（五次配对均值与标准差），与客户端漂移加剧的解释一致。
+
+十种受控条件中，负余弦更新对占比与固定阈值 BAcc 差距增量的描述性 Pearson 相关系数为 \(-0.41\)。真实医院上已完成 \(E\in\{1,2,5,10\}\) 与两种聚合权重的 40 组探索性对照。以 Long Beach VA 的 \(E=10\) 为例，均匀加权相对样本量加权的 BAcc 差为 \(-6.83\) 个百分点（配对 95\% 区间 \([-16.42,\,1.56]\)）。
+
+\subsection{预期成果与预期结论}
+
+终期拟交付可复现代码、固定划分、实验配置、逐轮日志与配对数据表，并补齐偏斜曲线、收敛图、概率可靠性图、更新余弦热力图及逐院收益森林图。
+
+根据现有阶段性结果，预期结论包括以下三点。
+
+（1）固定阈值下，FedAvg 的 BAcc 随数量偏斜加重而下降，三档特征偏斜的 BAcc 均低于均衡基准。标签偏斜下终局 BAcc 变化较小，但更新冲突更频繁，极度标签偏斜下增加本地训练轮次可能加剧客户端漂移。特征偏斜下的概率预测误差上升与训练集和测试集之间的域偏移一致。
+
+（2）FedAvg 相对于集中式的验证集 BCE 损失差在训练早期较大，极度标签偏斜和极度特征偏斜下的损失差高于均衡基准，并随训练推进而收窄。
+
+（3）合并与可估计的逐院协作收益方向尚不确定，院间收益差异亦缺乏统计证据。逐院估计受测试集抽样不确定性与单样本翻转步长限制，Switzerland 和 Long Beach VA 尤需补充阴性病例。
+
+\section{遇到的主要问题、难点与解决方案}
+
+\subsection{小医院样本稀疏、单类测试集与零值编码}
+
+Switzerland 唯一的阴性样本固定在训练集，测试集均仅含阳性样本，故 BAcc、AUROC 与协作收益不可估计，现阶段报告阳性样本的 Brier 分数与验证集损失。Long Beach VA 阴性测试样本稀少，逐院评估同时报告样本数、置信区间与单样本翻转步长。
+
+Switzerland 的胆固醇记录均为零，Long Beach VA 亦有零值，可能为缺失编码。目前按 FLamby 口径保留，后续将加入缺失指示变量、仅用训练集拟合插补参数，开展零值敏感性分析。
+
+\subsection{重复划分样本重叠与统计推断边界}
+
+五次划分共享部分样本，配对 Bootstrap 为重复记录赋予相同抽样权重，区间主要反映给定划分和已拟合模型下的测试集抽样不确定性。终期拟预先确定敏感性分析的主比较指标与实际意义阈值，并报告配对区间；条件允许时重复拟合以评估训练随机性。
+
+{\small
+\renewcommand{\refname}{参考文献与项目材料}
+\begin{thebibliography}{9}
+\setlength{\itemsep}{0.15em}
+\bibitem{fedavg}
+B.~McMahan, E.~Moore, D.~Ramage, S.~Hampson, and B.~Agüera y Arcas.
+Communication-Efficient Learning of Deep Networks from Decentralized Data.
+In \emph{Proc. AISTATS}, pp.~1273--1282, 2017.
+
+\bibitem{fedbn}
+X.~Li, M.~Jiang, X.~Zhang, M.~Kamp, and Q.~Dou.
+FedBN: Federated Learning on Non-IID Features via Local Batch Normalization.
+In \emph{Proc. ICLR}, 2021.
+
+\bibitem{niidbench}
+Q.~Li, Y.~Diao, Q.~Chen, and B.~He.
+Federated Learning on Non-IID Data Silos: An Experimental Study.
+In \emph{Proc. IEEE ICDE}, pp.~965--978, 2022.
+
+\bibitem{flamby}
+J.~Ogier du Terrail et al.
+FLamby: Datasets and Benchmarks for Cross-Silo Federated Learning in Realistic Healthcare Settings.
+In \emph{NeurIPS Datasets and Benchmarks Track}, 2022.
+
+\bibitem{uci}
+A.~Janosi, W.~Steinbrunn, M.~Pfisterer, and R.~Detrano.
+Heart Disease. UCI Machine Learning Repository, 1988.
+\href{https://doi.org/10.24432/C52P4X}{DOI 10.24432/C52P4X}.
+\end{thebibliography}
+
+\noindent 项目代码、单元测试与交互式结果：\url{https://github.com/quinbersun-netizen/Math3708-1}。
+
+}
+
+\end{document}

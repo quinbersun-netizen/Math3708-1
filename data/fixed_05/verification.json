@@ -1,0 +1,122 @@
+{
+  "step2/full_batch_equivalence.csv": {
+    "rows_checked": 155,
+    "max_invariant_absolute_difference": 0.0
+  },
+  "step2/rounds.csv": {
+    "rows_checked": 807,
+    "max_invariant_absolute_difference": 0.0
+  },
+  "step2/thresholds.csv": {
+    "rows_checked": 35,
+    "max_invariant_absolute_difference": 0.0
+  },
+  "step2/trials.csv": {
+    "rows_checked": 45,
+    "max_invariant_absolute_difference": 0.0
+  },
+  "step3/assignments.csv": {
+    "rows_checked": 22000,
+    "max_invariant_absolute_difference": 0.0
+  },
+  "step3/calibration.csv": {
+    "rows_checked": 1500,
+    "max_invariant_absolute_difference": 0.0
+  },
+  "step3/client_audit.csv": {
+    "rows_checked": 200,
+    "max_invariant_absolute_difference": 0.0
+  },
+  "step3/early_convergence.csv": {
+    "rows_checked": 150,
+    "max_invariant_absolute_difference": 0.0
+  },
+  "step3/gaps.csv": {
+    "rows_checked": 200,
+    "max_invariant_absolute_difference": 0.0
+  },
+  "step3/h1.csv": {
+    "rows_checked": 30,
+    "max_invariant_absolute_difference": 0.0
+  },
+  "step3/rounds.csv": {
+    "rows_checked": 6297,
+    "max_invariant_absolute_difference": 0.0
+  },
+  "step3/runs.csv": {
+    "rows_checked": 150,
+    "max_invariant_absolute_difference": 0.0
+  },
+  "step3/summary.csv": {
+    "rows_checked": 120,
+    "max_invariant_absolute_difference": 0.0
+  },
+  "step3/trials.csv": {
+    "rows_checked": 300,
+    "max_invariant_absolute_difference": 0.0
+  },
+  "step4/bootstrap_gains.csv": {
+    "rows_checked": 1000,
+    "max_invariant_absolute_difference": 0.0
+  },
+  "step4/gain_summary.csv": {
+    "rows_checked": 5,
+    "max_invariant_absolute_difference": 0.0
+  },
+  "step4/gains.csv": {
+    "rows_checked": 25,
+    "max_invariant_absolute_difference": 0.0
+  },
+  "step4/h2.csv": {
+    "rows_checked": 6,
+    "max_invariant_absolute_difference": 0.0
+  },
+  "step4/metrics.csv": {
+    "rows_checked": 75,
+    "max_invariant_absolute_difference": 0.0
+  },
+  "step4/predictions.csv": {
+    "rows_checked": 2205,
+    "max_invariant_absolute_difference": 0.0
+  },
+  "step4/site_summary.csv": {
+    "rows_checked": 60,
+    "max_invariant_absolute_difference": 0.0
+  },
+  "step4/training.csv": {
+    "rows_checked": 15,
+    "max_invariant_absolute_difference": 0.0
+  },
+  "step5/ablation.csv": {
+    "rows_checked": 200,
+    "max_invariant_absolute_difference": 0.0
+  },
+  "step5/ablation_summary.csv": {
+    "rows_checked": 40,
+    "max_invariant_absolute_difference": 0.0
+  },
+  "step5/coefficients.csv": {
+    "rows_checked": 700,
+    "max_invariant_absolute_difference": 0.0
+  },
+  "step5/drift_pairs.csv": {
+    "rows_checked": 9000,
+    "max_invariant_absolute_difference": 0.0
+  },
+  "step5/extreme_label_epochs.csv": {
+    "rows_checked": 10,
+    "max_invariant_absolute_difference": 0.0
+  },
+  "step5/mechanism_summary.csv": {
+    "rows_checked": 10,
+    "max_invariant_absolute_difference": 0.0
+  },
+  "step5/predictions.csv": {
+    "rows_checked": 5880,
+    "max_invariant_absolute_difference": 0.0
+  },
+  "step5/weight_contrasts.csv": {
+    "rows_checked": 20,
+    "max_invariant_absolute_difference": 0.0
+  }
+}

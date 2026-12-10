@@ -2,17 +2,18 @@
 import csv
 import json
 import re
-from dataclasses import asdict, replace
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import numpy as np
 
-from training import ClientData, Config, batch_lengths, fit
+from classification import FIXED_RESULTS, THRESHOLD, balanced_accuracy
+from training import ClientData, Config, batch_lengths, fit, predict_probability
 
 ROOT = Path(__file__).resolve().parent
 CACHE = ROOT / "data/step1/prepared.npz"
-OUT = ROOT / "data/step2"
+OUT = FIXED_RESULTS / "step2"
 REPORT = ROOT / "progress.html"
 RATES = (0.025, 0.075, 0.15)
 CONFIG = Config(rounds=30, local_epochs=2, batch_size=32, learning_rate=RATES[0], l2=0.01, seed=42)
@@ -125,8 +126,18 @@ def run_seed(data, index):
                                       loss=result.rounds[result.checkpoint_round]["val_loss"],
                                       checkpoint=result.checkpoint_round, stop=result.stop_reason))
         summary["series"][method] = [[row["equivalent_epochs"], row["val_loss"]] for row in result.rounds]
-        for scope, choice in result.thresholds.items():
-            entry = dict(seed=seed, method=method, scope=scope, **asdict(choice))
+        parameters = result.parameters if method == "local" else np.repeat(result.parameters, len(clients), axis=0)
+        validation = [(c.y_val, predict_probability(c.x_val, theta))
+                      for c, theta in zip(clients, parameters, strict=True)]
+        if method == "local":
+            groups = zip((c.client for c in clients), validation, strict=True)
+        else:
+            labels, scores = zip(*validation, strict=True)
+            groups = [("pooled", (np.concatenate(labels), np.concatenate(scores)))]
+        for scope, (y, probability) in groups:
+            positive = int(y.sum())
+            entry = dict(seed=seed, method=method, scope=scope, cutoff=THRESHOLD,
+                         balanced_accuracy=balanced_accuracy(y, probability), positive=positive, negative=len(y) - positive)
             thresholds.append(entry)
             label = "合并验证集" if scope == "pooled" else CLIENT_NAMES[scope]
             summary["thresholds"].append(entry | {"method": METHOD_NAMES[method], "scope": label})
@@ -185,7 +196,7 @@ def main():
         write_csv("rounds.csv", logs)
         write_csv("trials.csv", trials)
         write_csv("thresholds.csv", thresholds)
-        report("complete", "共享训练框架、预算对齐、验证集阈值与全批量等价核验均已完成。",
+        report("complete", "共享训练框架、预算对齐、固定 0.5 分类与全批量等价核验均已完成。",
                error=max_error, gate_seeds=len(data["seeds"]), gate_rounds=CONFIG.rounds,
                rounds=CONFIG.rounds, local_epochs=CONFIG.local_epochs, batch_size=CONFIG.batch_size,
                l2=CONFIG.l2, rates=RATES, seeds=summaries)

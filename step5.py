@@ -10,6 +10,7 @@ from pathlib import Path
 import numpy as np
 
 from bootstrap_eval import TestFold, draw_weights, evaluate_scope
+from classification import FIXED_RESULTS, THRESHOLD, classify
 from skew_design import CONDITIONS, prepare_seed, scenarios
 from step1 import SEEDS
 from step2 import CONFIG, natural_clients
@@ -18,7 +19,7 @@ from training import batch_lengths, fit, predict_probability
 
 ROOT = Path(__file__).resolve().parent
 CACHE = ROOT / "data/step1/prepared.npz"
-OUT = ROOT / "data/step5"
+OUT = FIXED_RESULTS / "step5"
 REPORT = ROOT / "progress.html"
 CLIENT_PAIRS = tuple(combinations(range(4), 2))
 SETTINGS = tuple((e, weight) for e in (1, 2, 5, 10) for weight in ("sample", "uniform"))
@@ -41,7 +42,7 @@ def publish(state, message, **fields):
 
 
 def read_csv(path):
-    with (ROOT / "data" / path).open(encoding="utf-8-sig", newline="") as file:
+    with (FIXED_RESULTS / path).open(encoding="utf-8-sig", newline="") as file:
         return list(csv.DictReader(file))
 
 
@@ -167,8 +168,7 @@ def mechanism_design(cache, total):
     write_csv("coefficients", coefficients)
     write_csv("mechanism_summary", measures)
     write_csv("extreme_label_epochs", stress)
-    r = float(np.corrcoef([row["negative_update_fraction"] for row in measures],
-                          [row["step3_delta_gap_bacc"] for row in measures])[0, 1])
+    r = drift_correlation(measures)
     stress_summary = [
         dict(local_epochs=e, rounds=60 // e, **{
             name: summary([row[name] for row in stress if row["local_epochs"] == e])
@@ -177,6 +177,12 @@ def mechanism_design(cache, total):
         for e in (2, 10)
     ]
     return report, r, stress_summary
+
+
+def drift_correlation(measures):
+    return float(np.corrcoef([row["negative_update_fraction"] for row in measures],
+                             [row["step3_delta_gap_bacc"] for row in measures])[0, 1])
+
 
 def ablation_fit(cache, index, rates, step4_predictions):
     seed = int(cache["seeds"][index])
@@ -187,7 +193,7 @@ def ablation_fit(cache, index, rates, step4_predictions):
     test = cache["partition"][index] == 2
     x, y, site, ids = (cache["X"][index, test], cache["y"][test],
                        cache["client"][test], cache["record_id"][test])
-    probabilities, predictions, records, diagnostics = [], [], [], []
+    probabilities, records, diagnostics = [], [], []
     for local_epochs, aggregation in SETTINGS:
         config = replace(CONFIG, rounds=total_epochs // local_epochs, local_epochs=local_epochs,
                          learning_rate=rates[seed], seed=seed)
@@ -198,25 +204,23 @@ def ablation_fit(cache, index, rates, step4_predictions):
         if (end["steps"], end["samples"]) != (epoch_steps * total_epochs, sizes.sum() * total_epochs):
             raise ValueError("Ablation training budget mismatch")
         probability = predict_probability(x, fit_result.parameters[0])
-        cutoff = fit_result.thresholds["pooled"].cutoff
-        prediction = (probability >= cutoff).astype(np.int8)
+        prediction = classify(probability)
         probabilities.append(probability)
-        predictions.append(prediction)
         if (local_epochs, aggregation) == (2, "sample"):
             prior = [step4_predictions[seed, str(record_id)] for record_id in ids]
             np.testing.assert_allclose(probability, [float(row["probability"]) for row in prior], rtol=0, atol=1e-14)
             np.testing.assert_array_equal(prediction, [int(row["prediction"]) for row in prior])
-            np.testing.assert_allclose(cutoff, [float(row["threshold"]) for row in prior], rtol=0, atol=1e-14)
+            np.testing.assert_array_equal(THRESHOLD, [float(row["threshold"]) for row in prior])
         weights = sizes / sizes.sum() if aggregation == "sample" else np.full(len(train), 1 / len(train))
         diagnostics.append(dict(seed=seed, local_epochs=local_epochs, aggregation=aggregation, rounds=config.rounds,
-                                learning_rate=config.learning_rate, threshold=cutoff, val_loss=end["val_loss"],
+                                learning_rate=config.learning_rate, threshold=THRESHOLD, val_loss=end["val_loss"],
                                 optimizer_steps=end["steps"], samples=end["samples"],
                                 equivalent_epochs=end["equivalent_epochs"],
                                 **{f"weight_{i}": float(weight) for i, weight in enumerate(weights)}))
         records.extend(dict(seed=seed, local_epochs=local_epochs, aggregation=aggregation, record_id=str(record_id),
-                            client=int(client), y=int(label), probability=float(prob), threshold=cutoff, prediction=int(pred))
+                            client=int(client), y=int(label), probability=float(prob), threshold=THRESHOLD, prediction=int(pred))
                        for record_id, client, label, prob, pred in zip(ids, site, y, probability, prediction, strict=True))
-    return TestFold(seed, ids, site, y, np.stack(probabilities), np.stack(predictions)), diagnostics, records
+    return TestFold(seed, ids, site, y, np.stack(probabilities)), diagnostics, records
 
 
 def assess_ablation(folds, weights, diagnostics, site, label):
@@ -268,7 +272,11 @@ def ablation_design(cache, controlled, total):
         prediction_rows.extend(records)
         print(f"Natural-site sensitivity seed {seed}: {len(entries)} configurations.", flush=True)
 
-    publish("running", "消融训练结束。正在用共享的记录权重计算各配置和权重差异的配对 95% 区间。",
+    return save_ablation(folds, diagnostics, prediction_rows, total)
+
+
+def save_ablation(folds, diagnostics, prediction_rows, total):
+    publish("running", "正在用共享的记录权重计算各配置和权重差异的配对 95% 区间。",
             completed=total, total=total)
     weights, discarded = draw_weights(folds, BOOTSTRAPS, BOOTSTRAP_SEED)
     per_seed, group_rows, contrast_rows, report = [], [], [], []

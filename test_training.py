@@ -4,7 +4,9 @@ from dataclasses import replace
 import numpy as np
 
 from step2 import full_batch_gate, load_data
-from training import ClientData, Config, choose_threshold, fit, gradient, logits
+from bootstrap_eval import test_metrics as bootstrap_metrics
+from classification import balanced_accuracy, classify
+from training import ClientData, Config, fit, gradient, logits
 
 
 class TrainingTests(unittest.TestCase):
@@ -52,13 +54,15 @@ class TrainingTests(unittest.TestCase):
         central = fit(self.clients, "central", config, keep_trajectory=True)
         np.testing.assert_allclose(fed.trajectory, central.trajectory, atol=1e-14)
 
-    def test_threshold_tie_and_single_class(self):
-        perfect = choose_threshold([0.2, 0.4, 0.6, 0.8], [0, 0, 1, 1])
-        self.assertEqual((perfect.cutoff, perfect.balanced_accuracy), (0.5, 1.0))
-        ties = choose_threshold([0.2, 0.2, 0.4, 0.8], [0, 1, 0, 1])
-        self.assertEqual((ties.cutoff, ties.balanced_accuracy), (0.5, 0.75))
-        single = choose_threshold([0.1, 0.9], [1, 1])
-        self.assertEqual((single.cutoff, single.balanced_accuracy), (0.5, None))
+    def test_fixed_threshold_boundary_and_single_class(self):
+        labels = np.array([0, 1, 0, 1])
+        scores = np.array([np.nextafter(0.5, 0), 0.5, 0.8, 0.3])
+        np.testing.assert_array_equal(classify(scores), [0, 1, 1, 0])
+        self.assertEqual(balanced_accuracy(labels, scores), 0.5)
+        weights = np.array([[1, 1, 1, 1], [3, 2, 1, 1]])
+        result = bootstrap_metrics(labels, scores[None, :], weights)
+        np.testing.assert_allclose(result["bacc"][:, 0], [0.5, (3 / 4 + 2 / 3) / 2])
+        self.assertIsNone(balanced_accuracy([1, 1], [0.1, 0.9]))
 
     def test_early_stop_returns_best_checkpoint_and_actual_cost(self):
         config = replace(self.config, patience=2, min_delta=100)

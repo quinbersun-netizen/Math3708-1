@@ -3,6 +3,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from classification import classify
+
 
 @dataclass(frozen=True)
 class TestFold:
@@ -11,7 +13,6 @@ class TestFold:
     site: np.ndarray
     y: np.ndarray
     probability: np.ndarray  # method × record
-    predicted: np.ndarray    # method × record
 
 
 def draw_weights(folds, replicates, random_seed):
@@ -63,7 +64,7 @@ def weighted_auc(y, probabilities, weights, positive, negative):
     return concordance / (positive * negative)
 
 
-def test_metrics(y, probability, predicted, weights):
+def test_metrics(y, probability, weights):
     """Return resampled BAcc, AUROC, and Brier, each as draws × methods."""
     n_draws, n_methods = len(weights), len(probability)
     brier = (weights @ ((probability - y) ** 2).T) / weights.sum(axis=1)[:, None]
@@ -75,6 +76,7 @@ def test_metrics(y, probability, predicted, weights):
     negative = weights @ (1 - y).astype(np.int32)
     if np.any((positive == 0) | (negative == 0)):
         raise ValueError("A resampling draw dropped a class required for BAcc and AUROC")
+    predicted = classify(probability)
     tpr = (weights @ (predicted * y).astype(np.int32).T) / positive[:, None]
     tnr = (weights @ ((1 - predicted) * (1 - y)).astype(np.int32).T) / negative[:, None]
     auc = np.column_stack([weighted_auc(y, scores, weights, positive, negative) for scores in probability])
@@ -88,10 +90,9 @@ def evaluate_scope(folds, weights, site):
         selected = np.ones(len(fold.y), dtype=bool) if site is None else fold.site == site
         y = fold.y[selected]
         probability = fold.probability[:, selected]
-        predicted = fold.predicted[:, selected]
-        point = test_metrics(y, probability, predicted, np.ones((1, len(y)), dtype=np.int16))
+        point = test_metrics(y, probability, np.ones((1, len(y)), dtype=np.int16))
         points.append({metric: value[0] for metric, value in point.items()})
-        draws.append(test_metrics(y, probability, predicted, weight[:, selected]))
+        draws.append(test_metrics(y, probability, weight[:, selected]))
         positive = int(y.sum())
         counts.append((positive, len(y) - positive))
     return points, draws, counts

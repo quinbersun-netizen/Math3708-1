@@ -8,8 +8,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import numpy as np
-from sklearn.metrics import balanced_accuracy_score, roc_auc_score
+from sklearn.metrics import roc_auc_score
 
+from classification import FIXED_RESULTS, THRESHOLD, balanced_accuracy, classify
 from skew_design import CONDITIONS, LEVELS, prepare_seed, scenarios
 from step1 import SEEDS
 from step2 import CONFIG, RATES, tune
@@ -17,12 +18,12 @@ from training import batch_lengths, fit, logits, sigmoid
 
 ROOT = Path(__file__).resolve().parent
 CACHE = ROOT / "data/step1/prepared.npz"
-OUT = ROOT / "data/step3"
+OUT = FIXED_RESULTS / "step3"
 REPORT = ROOT / "progress.html"
 METHODS = ("fedavg", "central", "limit")
 H1_METRICS = ("bacc", "auroc")
 LOSS_METRICS = ("brier", "bce")
-METRICS = (*H1_METRICS, "bacc05", *LOSS_METRICS)
+METRICS = (*H1_METRICS, *LOSS_METRICS)
 EARLY_ROUNDS = (5, 10, 30)
 CALIBRATION_BINS = 10
 
@@ -58,22 +59,43 @@ def fingerprint(record_ids):
     return hashlib.sha256("\n".join(sorted(record_ids)).encode("utf-8")).hexdigest()
 
 
+def long_reference(clients, config, rate):
+    longer = replace(config, rounds=240, learning_rate=rate, patience=20, min_delta=1e-5)
+    return fit(clients, "central", longer)
+
+
+def evaluate_model(data, scenario, method, parameters):
+    validation_logits = [logits(c.x_val, parameters) for c in scenario.clients]
+    labels = np.concatenate([c.y_val for c in scenario.clients])
+    if len(labels) != len(data.validation):
+        raise ValueError("Validation records were duplicated or dropped")
+    y = data.y[data.test]
+    z = logits(data.x[data.test], parameters)
+    probability = sigmoid(z)
+    metrics = dict(threshold=THRESHOLD, val_bacc=balanced_accuracy(labels, sigmoid(np.concatenate(validation_logits))),
+                   bacc=balanced_accuracy(y, probability), auroc=float(roc_auc_score(y, probability)),
+                   brier=float(np.mean((probability - y) ** 2)), bce=float(np.mean(np.logaddexp(0, z) - y * z)))
+    predictions = [dict(seed=data.seed, condition=scenario.key, method=method, record_id=str(record),
+                        y=int(label), probability=float(p), threshold=THRESHOLD, prediction=int(pred))
+                   for record, label, p, pred in zip(data.record_ids[data.test], y, probability, classify(probability), strict=True)]
+    return metrics, predictions
+
+
 def run_case(data, scenario):
     clients = scenario.clients
     config = replace(CONFIG, seed=data.seed)
     total_train = sum(len(c.y_train) for c in clients)
     steps_per_epoch = sum(len(batch_lengths(len(c.y_train), config.batch_size)) for c in clients)
-    x_test, y_test = data.x[data.test], data.y[data.test]
+    y_test = data.y[data.test]
     if len(np.unique(y_test)) != 2:
         raise ValueError("Step 3 global test set needs both classes")
-    rows, logs, trials, calibration = [], [], [], []
+    rows, logs, trials, calibration, predictions = [], [], [], [], []
     curves = {}
     rates = {}
     for method in METHODS:
         if method == "limit":
             rate = rates["central"]
-            longer = replace(config, rounds=240, learning_rate=rate, patience=20, min_delta=1e-5)
-            result = fit(clients, "central", longer)
+            result = long_reference(clients, config, rate)
         else:
             (rate, result), candidates = tune(clients, method, config)
             for candidate, output in candidates:
@@ -82,12 +104,9 @@ def run_case(data, scenario):
                                    validation_loss=output.rounds[-1]["val_loss"]))
         rates[method] = rate
 
-        # Thresholds and checkpoints are fixed by fit before the held-out test set is evaluated.
-        choice = result.thresholds["pooled"]
-        if choice.positive + choice.negative != len(data.validation):
-            raise ValueError("Validation records were duplicated or dropped")
-        z = logits(x_test, result.parameters[0])
-        probability = sigmoid(z)
+        metrics, records = evaluate_model(data, scenario, method, result.parameters[0])
+        predictions.extend(records)
+        probability = np.array([row["probability"] for row in records])
         bin_ids = np.minimum((probability * CALIBRATION_BINS).astype(int), CALIBRATION_BINS - 1)
         for bin_index in range(CALIBRATION_BINS):
             take = bin_ids == bin_index
@@ -115,17 +134,12 @@ def run_case(data, scenario):
                          test_ids_sha256=fingerprint(data.record_ids[data.test]),
                          optimizer_steps=last["steps"], train_visits=last["samples"],
                          equivalent_epochs=last["equivalent_epochs"],
-                         threshold=choice.cutoff, val_bacc=choice.balanced_accuracy,
                          val_loss=result.rounds[result.checkpoint_round]["val_loss"],
-                         bacc=float(balanced_accuracy_score(y_test, probability >= choice.cutoff)),
-                         auroc=float(roc_auc_score(y_test, probability)),
-                         bacc05=float(balanced_accuracy_score(y_test, probability >= 0.5)),
-                         brier=float(np.mean((probability - y_test) ** 2)),
-                         bce=float(np.mean(np.logaddexp(0, z) - y_test * z)),
+                         **metrics,
                          mean_cosine=float(np.mean(all_cosines)) if all_cosines else None,
                          negative_cosine_fraction=negative_fraction))
         curves[method] = [row["val_loss"] for row in result.rounds]
-    return rows, logs, trials, curves, calibration
+    return rows, logs, trials, curves, calibration, predictions
 
 
 def stats(values):
@@ -187,6 +201,20 @@ def compare_h1(runs, gaps, seeds):
                                  bacc_difference=bacc, auroc_difference=auroc, negative_cosine_difference=gradient))
             results.append(comparison)
     return rows, results
+
+
+def paired_bacc(runs, seeds):
+    bacc = {(r["seed"], r["condition"], r["method"]): r["bacc"] for r in runs}
+    rows, summaries = [], []
+    for condition, *_ in CONDITIONS:
+        comparisons = [(method, "balanced", method) for method in METHODS]
+        comparisons.append(("fedavg", condition, "central"))
+        for method, ref_condition, ref_method in comparisons:
+            key = dict(condition=condition, method=method, reference_condition=ref_condition, reference_method=ref_method)
+            values = [100 * (bacc[seed, condition, method] - bacc[seed, ref_condition, ref_method]) for seed in seeds]
+            rows.extend(dict(seed=seed, **key, difference_pp=value) for seed, value in zip(seeds, values, strict=True))
+            summaries.append(dict(**key, n=len(seeds), **{name + "_pp": v for name, v in stats(values).items()}))
+    return rows, summaries
 
 
 def convergence_summary(details, seeds):
@@ -252,11 +280,12 @@ def main():
         ))
         print(f"Preflight complete: {len(audit)} client audit rows, before training.", flush=True)
 
-        runs, logs, trials, details, calibration = [], [], [], [], []
+        runs, logs, trials, details, calibration, predictions = [], [], [], [], [], []
         for index, (data, scenario) in enumerate(pairs):
             publish("running", f"训练前审计通过。正在运行 {scenario.key}，种子 {data.seed}。",
                     completed=len(runs), total=total)
-            current, trajectory, candidates, curves, bins = run_case(data, scenario)
+            current, trajectory, candidates, curves, bins, records = run_case(data, scenario)
+            predictions.extend(records)
             calibration.extend(bins)
             runs.extend(current)
             logs.extend(trajectory)
@@ -271,10 +300,12 @@ def main():
             raise AssertionError("Incomplete Step 3 experiment matrix")
         gaps, summary, groups = aggregate(runs, seeds)
         comparisons, h1 = compare_h1(runs, gaps, seeds)
+        paired, paired_summary = paired_bacc(runs, seeds)
         early_rows, early = convergence_summary(details, seeds)
         for name, rows in (("runs", runs), ("rounds", logs), ("trials", trials), ("gaps", gaps),
                            ("summary", summary), ("h1", comparisons), ("calibration", calibration),
-                           ("early_convergence", early_rows)):
+                           ("early_convergence", early_rows), ("predictions", predictions),
+                           ("paired_bacc", paired), ("paired_bacc_summary", paired_summary)):
             write_csv(f"{name}.csv", rows)
         publish("complete", f"{len(CONDITIONS)} 种条件、{len(seeds)} 个种子与 {len(METHODS)} 种训练方式已核验。方案 A、概率误差与早期收敛结果已更新。",
                 completed=len(runs), total=total, seeds=seeds, groups=groups, h1=h1, details=details,

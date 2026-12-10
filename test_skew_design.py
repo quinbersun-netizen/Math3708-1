@@ -47,7 +47,7 @@ class SkewDesignTests(unittest.TestCase):
     def test_accuracy_and_loss_gaps_share_disadvantage_direction(self):
         seeds = [42, 43]
         runs = [
-            dict(seed=seed, condition=key, method=method, bacc=bacc, auroc=bacc, bacc05=bacc, bce=loss, brier=loss)
+            dict(seed=seed, condition=key, method=method, bacc=bacc, auroc=bacc, bce=loss, brier=loss)
             for key in self.cases
             for seed in seeds
             for method, bacc, loss in (
